@@ -697,12 +697,34 @@ export const aplicarAbonoCtaCteProveedor = async (req, res) => {
 
     let nrosComp = [];
     let compById = {};
+    let compDatosContablesById = {};
     if (compIdsUnicos.length > 0) {
       const comps = await ComprobanteEgreso.findAll({
-        attributes: ["id", "nrocomprobante"],
-        where: { id: { [Op.in]: compIdsUnicos } },
+        attributes: [
+          "id",
+          "nrocomprobante",
+          "imputacioncontable_id",
+          "empresa_id",
+        ],
+        where: {
+          id: { [Op.in]: compIdsUnicos },
+          empresa_id,
+        },
         transaction: t,
       });
+
+      compDatosContablesById = Object.fromEntries(
+        comps.map((c) => [
+          Number(c.id),
+          {
+            imputacioncontable_id:
+              c.imputacioncontable_id || null,
+
+            empresa_id:
+              c.empresa_id || empresa_id,
+          },
+        ])
+      );
       compById = Object.fromEntries(comps.map(c => [c.id, (c.nrocomprobante || c.id)]));
       const etiquetas = [];
       for (const a of aplicaciones) {
@@ -2239,6 +2261,68 @@ export const aplicarAbonoCtaCteProveedor = async (req, res) => {
     const abonosCreados =
       [];
 
+    // ============================================================
+    // DISTRIBUCIÓN CONTABLE POR MOVIMIENTO FINANCIERO
+    // ============================================================
+
+    const distribucionContablePorMovimiento = new Map();
+
+    const registrarDistribucionContable = ({
+      tipoMovimiento,
+      movimiento_id,
+      cargo,
+      importe,
+    }) => {
+
+      // Las compensaciones no son movimientos financieros.
+      if (
+        !movimiento_id ||
+        tipoMovimiento === "AjusteComprobanteEgreso"
+      ) {
+        return;
+      }
+
+      const clave =
+        `${tipoMovimiento}:${movimiento_id}`;
+
+      const compId =
+        Number(cargo.comprobanteegreso_id || 0);
+
+      const datosComprobante =
+        compDatosContablesById[compId] || {};
+
+      if (!distribucionContablePorMovimiento.has(clave)) {
+
+        distribucionContablePorMovimiento.set(clave, {
+          tipoMovimiento,
+          movimiento_id: Number(movimiento_id),
+          aplicaciones: [],
+        });
+      }
+
+      distribucionContablePorMovimiento
+        .get(clave)
+        .aplicaciones.push({
+
+          comprobanteegreso_id:
+            compId || null,
+
+          cargo_id:
+            cargo.id,
+
+          importe:
+            Number(importe || 0),
+
+          imputacioncontable_id:
+            datosComprobante.imputacioncontable_id || null,
+
+          categoriaegreso_id:
+            cargo.categoriaegreso_id || null,
+
+          proyecto_id:
+            Number(empresa_id),
+        });
+    };
 
     /*
      * ------------------------------------------------------------
@@ -2839,6 +2923,21 @@ export const aplicarAbonoCtaCteProveedor = async (req, res) => {
           }
         );
 
+        // Registrar la información contable correspondiente
+        // a esta porción del movimiento financiero.
+
+        registrarDistribucionContable({
+          tipoMovimiento:
+            pagoActual.tipoMovimiento,
+
+          movimiento_id:
+            pagoActual.movimiento_id,
+
+          cargo,
+
+          importe:
+            importePorcion,
+        });
 
         abonosCreados.push({
           id:
@@ -2990,7 +3089,11 @@ export const aplicarAbonoCtaCteProveedor = async (req, res) => {
 
           formapago_id:
             resolvedFormaPagoId,
+
+          categoriaegreso_id:
+            cargo.categoriaegreso_id || null,
         },
+
         {
           transaction: t,
         }
@@ -3261,6 +3364,196 @@ export const aplicarAbonoCtaCteProveedor = async (req, res) => {
           transaction: t,
         }
       );
+    }
+
+    // ============================================================
+    // 9.6) COMPLETAR INFORMACIÓN CONTABLE DE TESORERÍA
+    // ============================================================
+
+    const modelosMovimientosContables = {
+
+      MovimientoCajaTesoreria:
+        MovimientoCajaTesoreria,
+
+      MovimientoBancoTesoreria:
+        MovimientoBancoTesoreria,
+
+      EcheqEmitido:
+        EcheqEmitido,
+
+      PagoTarjetaCredito:
+        PagoTarjetaCredito,
+
+      PagoProgramadoTesoreria:
+        PagoProgramadoTesoreria,
+    };
+
+
+    // Devuelve un ID solamente cuando todas las aplicaciones
+    // tienen informado el mismo valor.
+
+    const resolverIdContableComun = (registros, campo) => {
+
+      if (!registros.length) {
+        return null;
+      }
+
+      const valores = registros.map((r) =>
+        Number(r[campo] || 0)
+      );
+
+      if (valores.some((v) => v <= 0)) {
+        return null;
+      }
+
+      const unicos = [...new Set(valores)];
+
+      return unicos.length === 1
+        ? unicos[0]
+        : null;
+    };
+
+
+    for (
+      const distribucion
+      of distribucionContablePorMovimiento.values()
+    ) {
+
+      const Modelo =
+        modelosMovimientosContables[
+        distribucion.tipoMovimiento
+        ];
+
+      if (!Modelo) {
+        continue;
+      }
+
+      const movimiento = await Modelo.findByPk(
+        distribucion.movimiento_id,
+        {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        }
+      );
+
+      if (!movimiento) {
+
+        throw new Error(
+          `No se encontró el movimiento ` +
+          `${distribucion.tipoMovimiento} ` +
+          `#${distribucion.movimiento_id}.`
+        );
+      }
+
+      // Validar empresa cuando el modelo dispone del campo.
+      if (
+        Modelo.rawAttributes.empresa_id &&
+        movimiento.empresa_id != null &&
+        Number(movimiento.empresa_id) !== Number(empresa_id)
+      ) {
+
+        throw new Error(
+          `El movimiento #${movimiento.id} ` +
+          `pertenece a otra empresa.`
+        );
+      }
+
+      const imputacionContableId =
+        resolverIdContableComun(
+          distribucion.aplicaciones,
+          "imputacioncontable_id"
+        );
+
+      const categoriaEgresoId =
+        resolverIdContableComun(
+          distribucion.aplicaciones,
+          "categoriaegreso_id"
+        );
+
+      const montoDistribuido =
+        distribucion.aplicaciones.reduce(
+          (total, aplicacion) =>
+            total + Number(aplicacion.importe || 0),
+          0
+        );
+
+      const montoMovimiento =
+        Number(
+          movimiento.monto ??
+          movimiento.importe ??
+          0
+        );
+
+      const movimientoTotalmenteDistribuido =
+        Math.abs(
+          montoMovimiento - montoDistribuido
+        ) <= 0.0001;
+
+      const datosActualizar = {};
+
+
+      // ----------------------------------------------------------
+      // IMPUTACIÓN CONTABLE
+      // ----------------------------------------------------------
+
+      if (
+        Modelo.rawAttributes.imputacioncontable_id &&
+        movimiento.imputacioncontable_id == null &&
+        imputacionContableId &&
+        movimientoTotalmenteDistribuido
+      ) {
+
+        datosActualizar.imputacioncontable_id =
+          imputacionContableId;
+      }
+
+
+      // ----------------------------------------------------------
+      // CATEGORÍA DE EGRESO
+      // ----------------------------------------------------------
+
+      if (
+        Modelo.rawAttributes.categoriaegreso_id &&
+        movimiento.categoriaegreso_id == null &&
+        categoriaEgresoId &&
+        movimientoTotalmenteDistribuido
+      ) {
+
+        datosActualizar.categoriaegreso_id =
+          categoriaEgresoId;
+      }
+
+
+      // ----------------------------------------------------------
+      // PROYECTO
+      // Si no existe, utilizamos empresa_id.
+      // ----------------------------------------------------------
+
+      if (
+        Modelo.rawAttributes.proyecto_id &&
+        movimiento.proyecto_id == null
+      ) {
+
+        datosActualizar.proyecto_id =
+          Number(empresa_id);
+      }
+
+
+      // ----------------------------------------------------------
+      // ACTUALIZAR ÚNICAMENTE LOS CAMPOS FALTANTES
+      // ----------------------------------------------------------
+
+      if (
+        Object.keys(datosActualizar).length > 0
+      ) {
+
+        await movimiento.update(
+          datosActualizar,
+          {
+            transaction: t,
+          }
+        );
+      }
     }
 
     // ============ 10) Recalcular COMPROBANTES afectados ============

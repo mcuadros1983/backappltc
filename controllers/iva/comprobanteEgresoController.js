@@ -1404,10 +1404,7 @@ export const eliminarComprobanteEgreso = async (req, res) => {
   }
 };
 
-
-
 // ==== Helpers locales para Gasto Estimado (con transacción) ====
-
 async function recomputarInstanciaTx(instanciaId, t) {
   const inst = await GastoEstimadoInstancia.findByPk(instanciaId, { transaction: t });
   if (!inst) return null;
@@ -1554,7 +1551,6 @@ async function aplicarPagoAInstanciaTx({
     plantilla_actualizada: plantillaActualizada,
   };
 }
-
 
 export const emitirComprobanteEgreso = async (req, res) => {
   const t = await sequelize.transaction();
@@ -2349,6 +2345,27 @@ export const emitirComprobanteEgreso = async (req, res) => {
       const instanciaId = Number(p?.gastoestimado?.instancia_id || 0);
       const obsPago = p.detalle || `Pago comp. ${comp.nrocomprobante}`;
 
+      // ============================================================
+      // DATOS CONTABLES DEL MOVIMIENTO DE TESORERÍA
+      // ============================================================
+
+      const datosContablesPago = {
+
+        imputacioncontable_id:
+          p.imputacioncontable_id ||
+          imputacionHeader ||
+          null,
+
+        categoriaegreso_id:
+          p.categoriaegreso_id ||
+          null,
+
+        proyecto_id:
+          p.proyecto_id ||
+          comprobante.proyecto_id ||
+          Number(empresa_id),
+      };
+
       // No permitir aplicar una instancia de gasto estimado
       // cuando la fila utiliza un movimiento existente.
       if (
@@ -2478,6 +2495,18 @@ export const emitirComprobanteEgreso = async (req, res) => {
           await r.update(
             {
               comprobanteegreso_id: comp.id,
+
+              imputacioncontable_id:
+                r.imputacioncontable_id ??
+                datosContablesPago.imputacioncontable_id,
+
+              categoriaegreso_id:
+                r.categoriaegreso_id ??
+                datosContablesPago.categoriaegreso_id,
+
+              proyecto_id:
+                r.proyecto_id ??
+                datosContablesPago.proyecto_id,
             },
             {
               transaction: t,
@@ -2578,6 +2607,21 @@ export const emitirComprobanteEgreso = async (req, res) => {
             comp.id,
         };
 
+        // Completar información contable faltante
+        // sin modificar datos previamente registrados.
+
+        for (const [campo, valor] of Object.entries(datosContablesPago)) {
+
+          if (
+            hasAttr(campo) &&
+            r[campo] == null &&
+            valor != null
+          ) {
+
+            patch[campo] = valor;
+          }
+        }
+
         /*
          * Registros normales:
          * comportamiento histórico.
@@ -2643,19 +2687,19 @@ export const emitirComprobanteEgreso = async (req, res) => {
 
           await pagoProgramado.update(
             {
-              comprobanteegreso_id:
-                comp.id,
+              comprobanteegreso_id: comp.id,
 
-              /*
-               * IMPORTANTE:
-               *
-               * NO reemplazamos ordenpago_id.
-               *
-               * PagoProgramadoTesoreria conserva la OP que se
-               * generó originalmente al crear el compromiso.
-               *
-               * El comprobante conserva su propia OrdenPago.
-               */
+              imputacioncontable_id:
+                pagoProgramado.imputacioncontable_id ??
+                datosContablesPago.imputacioncontable_id,
+
+              categoriaegreso_id:
+                pagoProgramado.categoriaegreso_id ??
+                datosContablesPago.categoriaegreso_id,
+
+              proyecto_id:
+                pagoProgramado.proyecto_id ??
+                datosContablesPago.proyecto_id,
             },
             {
               transaction: t,
@@ -2690,8 +2734,9 @@ export const emitirComprobanteEgreso = async (req, res) => {
             referencia_id: comp.id,
             referencia_tipo: "ComprobanteEgreso",
             observaciones: null,
-            categoriaegreso_id: p.categoriaegreso_id || null,
-            imputacioncontable_id: p.imputacioncontable_id || imputacionHeader || null,
+            // categoriaegreso_id: p.categoriaegreso_id || null,
+            // imputacioncontable_id: p.imputacioncontable_id || imputacionHeader || null,
+            ...datosContablesPago,
             ordenpago_id: orden.id,
             comprobanteegreso_id: comp.id || null,
             proveedor_id: comprobante.proveedor_id || null,
@@ -2723,10 +2768,30 @@ export const emitirComprobanteEgreso = async (req, res) => {
       if (medio === "transferencia" || medio === "banco") {
         if (!p.banco_id) throw new Error("banco_id es requerido para pago por transferencia");
 
+        // const mov = await MovimientoBancoTesoreria.create(
+        //   {
+        //     tipo: "egreso",
+        //     descripcion: p.detalle || `Pago comp. ${comp.nrocomprobante} por transferencia`,
+        //     monto,
+        //     fecha: fechaPago,
+        //     banco_id: p.banco_id,
+        //     empresa_id,
+        //     formapago_id: p.formapago_id || null,
+        //     referencia_id: comp.id,
+        //     referencia_tipo: "ComprobanteEgreso",
+        //     observaciones: p.observaciones || null,
+        //     ordenpago_id: orden.id,
+        //     comprobanteegreso_id: comp.id,
+        //     proveedor_id: comprobante.proveedor_id || null,
+        //   },
+        //   { transaction: t }
+        // );
+
         const mov = await MovimientoBancoTesoreria.create(
           {
             tipo: "egreso",
-            descripcion: p.detalle || `Pago comp. ${comp.nrocomprobante} por transferencia`,
+            descripcion: p.detalle ||
+              `Pago comp. ${comp.nrocomprobante} por transferencia`,
             monto,
             fecha: fechaPago,
             banco_id: p.banco_id,
@@ -2735,6 +2800,9 @@ export const emitirComprobanteEgreso = async (req, res) => {
             referencia_id: comp.id,
             referencia_tipo: "ComprobanteEgreso",
             observaciones: p.observaciones || null,
+
+            ...datosContablesPago,
+
             ordenpago_id: orden.id,
             comprobanteegreso_id: comp.id,
             proveedor_id: comprobante.proveedor_id || null,
@@ -2771,6 +2839,22 @@ export const emitirComprobanteEgreso = async (req, res) => {
           throw new Error("fecha_vencimiento no puede ser anterior a la fecha de emisión del eCheq");
         }
 
+        // const cheq = await EcheqEmitido.create(
+        //   {
+        //     comprobanteegreso_id: comp.id,
+        //     proveedor_id: comprobante.proveedor_id || null,
+        //     empresa_id,
+        //     numero_echeq: p.numero_echeq || null,
+        //     banco_id: p.banco_id,
+        //     fecha_emision: fechaEmision,
+        //     fecha_vencimiento: fechaVto,
+        //     importe: monto,
+        //     estado: "emitido",
+        //     ordenpago_id: orden.id,
+        //   },
+        //   { transaction: t }
+        // );
+
         const cheq = await EcheqEmitido.create(
           {
             comprobanteegreso_id: comp.id,
@@ -2783,6 +2867,8 @@ export const emitirComprobanteEgreso = async (req, res) => {
             importe: monto,
             estado: "emitido",
             ordenpago_id: orden.id,
+
+            ...datosContablesPago,
           },
           { transaction: t }
         );
@@ -2811,6 +2897,25 @@ export const emitirComprobanteEgreso = async (req, res) => {
         if (!p.tipotarjeta_id) throw new Error("tipotarjeta_id es requerido para pago con tarjeta");
         if (!p.marcatarjeta_id) throw new Error("marcatarjeta_id es requerido para pago con tarjeta");
 
+        // const tar = await PagoTarjetaCredito.create(
+        //   {
+        //     fecha: fechaPago,
+        //     importe: monto,
+        //     comprobanteegreso_id: comp.id,
+        //     empresa_id,
+        //     proveedor_id: comprobante.proveedor_id || null,
+        //     tipotarjeta_id: p.tipotarjeta_id || null,
+        //     marcatarjeta_id: p.marcatarjeta_id || null,
+        //     cupon_numero: p.cupon_numero || null,
+        //     planpago_id: p.planpago_id || null,
+        //     concepto: p.detalle || `Pago comp. ${comp.nrocomprobante} con tarjeta`,
+        //     observaciones: null,
+        //     estado: "pendiente",
+        //     ordenpago_id: orden.id,
+        //   },
+        //   { transaction: t }
+        // );
+
         const tar = await PagoTarjetaCredito.create(
           {
             fecha: fechaPago,
@@ -2822,10 +2927,13 @@ export const emitirComprobanteEgreso = async (req, res) => {
             marcatarjeta_id: p.marcatarjeta_id || null,
             cupon_numero: p.cupon_numero || null,
             planpago_id: p.planpago_id || null,
-            concepto: p.detalle || `Pago comp. ${comp.nrocomprobante} con tarjeta`,
+            concepto: p.detalle ||
+              `Pago comp. ${comp.nrocomprobante} con tarjeta`,
             observaciones: null,
             estado: "pendiente",
             ordenpago_id: orden.id,
+
+            ...datosContablesPago,
           },
           { transaction: t }
         );
@@ -2869,7 +2977,10 @@ export const emitirComprobanteEgreso = async (req, res) => {
             comprobanteegreso_id: comp.id,
             anulado: false,
             ordenpago_id: orden.id,
-            formapago_id: p.formapago_id || null,   // 👈 NUEVO: forma de pago prevista (informativa)
+            formapago_id: p.formapago_id || null,
+
+            categoriaegreso_id:
+              datosContablesPago.categoriaegreso_id,
           },
           { transaction: t }
         );
@@ -2934,8 +3045,6 @@ export const emitirComprobanteEgreso = async (req, res) => {
     return res.status(400).json({ error: error.message || "No se pudo emitir el comprobante" });
   }
 };
-
-
 
 export const getComprobanteEgresoDetalle = async (req, res) => {
   try {

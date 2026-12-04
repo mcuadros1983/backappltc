@@ -543,6 +543,19 @@ export const eliminarMovimientoBancoTesoreria = async (req, res) => {
     const mov = await MovimientoBancoTesoreria.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
     if (!mov) throw new Error("Movimiento bancario no encontrado");
 
+    // ============================================================
+    // VALIDAR SI EL MOVIMIENTO PUEDE SER ELIMINADO
+    // ============================================================
+
+    if (mov.referencia_id != null) {
+
+      await t.rollback();
+
+      return res.status(409).json({
+        error: "No se puede eliminar un movimiento bancario que tiene una referencia asociada.",
+      });
+    }
+
     const refPagoProgramado =
       String(
         mov.referencia_tipo || ""
@@ -4516,47 +4529,6 @@ export const obtenerMovimientoBancoPorId = async (req, res, next) => {
   }
 };
 
-/**
- * PUT /movimientos-banco-tesoreria/:id
- * Edición básica (descripcion, observaciones, categoriaingreso_id, proyecto_id, anulado)
- * *No* permite cambiar empresa_id/banco_id/tipo/monto en este endpoint (puede hacerse otro específico).
- */
-// export const actualizarMovimientoBanco = async (req, res, next) => {
-//   const t = await sequelize.transaction();
-//   try {
-//     const row = await MovimientoBancoTesoreria.findByPk(req.params.id, {
-//       transaction: t,
-//       lock: t.LOCK.UPDATE,
-//     });
-//     if (!row) {
-//       await t.rollback();
-//       return res.status(404).json({ error: "Movimiento no encontrado" });
-//     }
-
-//     const {
-//       descripcion,
-//       observaciones,
-//       categoriaingreso_id = null,
-//       proyecto_id = null,
-//       anulado = undefined,
-//     } = req.body || {};
-
-//     const updates = {};
-//     if (descripcion !== undefined) updates.descripcion = String(descripcion || "").trim();
-//     if (observaciones !== undefined) updates.observaciones = observaciones || null;
-//     if (categoriaingreso_id !== undefined) updates.categoriaingreso_id = categoriaingreso_id || null;
-//     if (proyecto_id !== undefined) updates.proyecto_id = proyecto_id || null;
-//     if (anulado !== undefined) updates.anulado = !!anulado;
-
-//     await row.update(updates, { transaction: t });
-//     await t.commit();
-//     return res.json({ ok: true, movimiento: row });
-//   } catch (err) {
-//     await t.rollback();
-//     next(err);
-//   }
-// };
-
 export const actualizarMovimientoBanco = async (req, res, next) => {
   const t = await sequelize.transaction();
 
@@ -4581,10 +4553,38 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
     // SOLO SE PUEDEN EDITAR MOVIMIENTOS BANCARIOS INDEPENDIENTES
     // ============================================================
 
+    // const tieneVinculacion =
+    //   row.referencia_id != null ||
+    //   row.referencia_tipo != null ||
+    //   row.ordenpago_id != null ||
+    //   row.comprobanteegreso_id != null ||
+    //   row.comprobanteingreso_id != null;
+
+    let orden = null;
+
+    if (row.ordenpago_id != null) {
+      orden = await OrdenPago.findByPk(
+        row.ordenpago_id,
+        {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        }
+      );
+    }
+
+    const ordenPendiente =
+      orden?.estado === "pendiente_aplicacion" &&
+      orden.comprobanteegreso_id == null &&
+      Number(orden.empresa_id) === Number(row.empresa_id);
+
+    const referenciaEsOrdenPropia =
+      ordenPendiente &&
+      String(row.referencia_tipo || "").toLowerCase() === "ordenpago" &&
+      Number(row.referencia_id) === Number(orden.id);
+
     const tieneVinculacion =
-      row.referencia_id != null ||
-      row.referencia_tipo != null ||
-      row.ordenpago_id != null ||
+      (row.referencia_id != null && !referenciaEsOrdenPropia) ||
+      (row.ordenpago_id != null && !ordenPendiente) ||
       row.comprobanteegreso_id != null ||
       row.comprobanteingreso_id != null;
 
@@ -4601,6 +4601,15 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
     // CAMPOS EDITABLES
     // ============================================================
 
+    // const {
+    //   descripcion,
+    //   observaciones,
+    //   categoriaingreso_id,
+    //   categoriaegreso_id,
+    //   proyecto_id,
+    //   anulado,
+    // } = req.body || {};
+
     const {
       descripcion,
       observaciones,
@@ -4608,6 +4617,7 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
       categoriaegreso_id,
       proyecto_id,
       anulado,
+      monto,
     } = req.body || {};
 
     const updates = {};
@@ -4642,6 +4652,97 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
         !!anulado;
     }
 
+    // Actualizar importe del movimiento y de la Orden de Pago.
+
+    if (monto !== undefined) {
+
+      const montoNuevo = Number(monto);
+
+      if (
+        !Number.isFinite(montoNuevo) ||
+        Math.round(montoNuevo * 100) <= 0 ||
+        montoNuevo > 99999999.99
+      ) {
+        await t.rollback();
+
+        return res.status(400).json({
+          error: "El monto ingresado no es válido.",
+        });
+      }
+
+      const montoAnteriorCentavos =
+        Math.round(Number(row.monto) * 100);
+
+      const montoNuevoCentavos =
+        Math.round(montoNuevo * 100);
+
+      const diferencia =
+        montoNuevoCentavos - montoAnteriorCentavos;
+
+      if (diferencia !== 0) {
+
+        // No modificar importes que ya afectan una cuenta corriente.
+        const abonoRelacionado =
+          await MovimientoCtaCteProveedor.findOne({
+            where: {
+              tipo: "abono",
+              anulado: {
+                [Op.or]: [false, null],
+              },
+              [Op.or]: [
+                {
+                  referencia_tipo: "MovimientoBancoTesoreria",
+                  referencia_id: row.id,
+                },
+                ...(orden ? [
+                  { ordenpago_id: orden.id },
+                  {
+                    origen_tipo: "OrdenPago",
+                    origen_id: orden.id,
+                  },
+                ] : []),
+              ],
+            },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          });
+
+        if (abonoRelacionado) {
+          await t.rollback();
+
+          return res.status(409).json({
+            error: "El importe está vinculado a una cuenta corriente.",
+          });
+        }
+
+        updates.monto = montoNuevoCentavos / 100;
+
+        if (ordenPendiente) {
+
+          const nuevoTotalCentavos =
+            Math.round(Number(orden.total) * 100) +
+            diferencia;
+
+          if (nuevoTotalCentavos <= 0) {
+            await t.rollback();
+
+            return res.status(400).json({
+              error: "El total de la Orden de Pago no es válido.",
+            });
+          }
+
+          await orden.update(
+            {
+              total: nuevoTotalCentavos / 100,
+            },
+            {
+              transaction: t,
+            }
+          );
+        }
+      }
+    }
+
     await row.update(
       updates,
       {
@@ -4654,6 +4755,7 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
     return res.json({
       ok: true,
       movimiento: row,
+      ordenpago: orden,
     });
 
   } catch (err) {
