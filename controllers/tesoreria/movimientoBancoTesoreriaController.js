@@ -107,6 +107,151 @@ export const actualizarMovimientoBancoTesoreria = async (req, res) => {
   }
 };
 
+// ============================================================
+// VALIDAR ACREDITACIÓN BANCARIA DE ECHEQ EMITIDO
+// ============================================================
+
+const validarAcreditacionEcheqBanco = async (mov, t) => {
+
+  const normalizar = (valor) =>
+    String(valor || "").trim().toLowerCase();
+
+  // 1. Validar movimiento bancario
+
+  if (
+    mov.anulado ||
+    normalizar(mov.tipo) !== "egreso" ||
+    normalizar(mov.referencia_tipo) !== "echeqemitido" ||
+    !mov.referencia_id ||
+    mov.comprobanteingreso_id != null
+  ) {
+    throw new Error(
+      "El movimiento no corresponde a una acreditación bancaria válida de eCheq."
+    );
+  }
+
+  // 2. Buscar y bloquear el eCheq
+
+  const ech = await EcheqEmitido.findByPk(
+    mov.referencia_id,
+    {
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    }
+  );
+
+  if (!ech) {
+    throw new Error(
+      "No se encontró el eCheq asociado."
+    );
+  }
+
+  if (
+    ech.anulado ||
+    normalizar(ech.estado) !== "acreditado"
+  ) {
+    throw new Error(
+      "El eCheq asociado no se encuentra acreditado o está anulado."
+    );
+  }
+
+  // 3. Validar empresa
+
+  if (
+    mov.empresa_id == null ||
+    ech.empresa_id == null ||
+    Number(mov.empresa_id) !== Number(ech.empresa_id)
+  ) {
+    throw new Error(
+      "La empresa del movimiento bancario no coincide con la del eCheq."
+    );
+  }
+
+  // 4. Validar banco
+
+  if (
+    mov.banco_id == null ||
+    ech.banco_id == null ||
+    Number(mov.banco_id) !== Number(ech.banco_id)
+  ) {
+    throw new Error(
+      "La cuenta bancaria no coincide con la del eCheq."
+    );
+  }
+
+  // 5. Validar importes en centavos
+
+  const montoBanco =
+    Math.round(Number(mov.monto) * 100);
+
+  const montoEcheq =
+    Math.round(Number(ech.importe) * 100);
+
+  if (
+    !Number.isFinite(montoBanco) ||
+    !Number.isFinite(montoEcheq) ||
+    montoBanco <= 0 ||
+    montoBanco !== montoEcheq
+  ) {
+    throw new Error(
+      "El importe bancario no coincide con el importe del eCheq."
+    );
+  }
+
+  // 6. Validar vinculaciones directas
+
+  if (
+    mov.ordenpago_id != null &&
+    Number(mov.ordenpago_id) !== Number(ech.ordenpago_id)
+  ) {
+    throw new Error(
+      "La orden de pago del movimiento no coincide con la del eCheq."
+    );
+  }
+
+  if (
+    mov.comprobanteegreso_id != null &&
+    Number(mov.comprobanteegreso_id) !==
+      Number(ech.comprobanteegreso_id)
+  ) {
+    throw new Error(
+      "El comprobante bancario no coincide con el comprobante del eCheq."
+    );
+  }
+
+  // 7. Validar acreditación bancaria única
+
+  const movimientosAsociados =
+    await MovimientoBancoTesoreria.findAll({
+      where: {
+        referencia_id: ech.id,
+        [Op.or]: [
+          { anulado: false },
+          { anulado: null },
+        ],
+      },
+      transaction: t,
+    });
+
+  const acreditacionesActivas =
+    movimientosAsociados.filter(
+      registro =>
+        normalizar(registro.referencia_tipo) ===
+        "echeqemitido"
+    );
+
+  if (
+    acreditacionesActivas.length !== 1 ||
+    Number(acreditacionesActivas[0].id) !== Number(mov.id)
+  ) {
+    throw new Error(
+      "El eCheq posee acreditaciones bancarias inconsistentes o duplicadas."
+    );
+  }
+
+  return ech;
+};
+
 export const eliminarMovimientoBancoTesoreria = async (req, res) => {
   const t = await sequelize.transaction();
   const t0 = Date.now();
@@ -542,6 +687,156 @@ export const eliminarMovimientoBancoTesoreria = async (req, res) => {
 
     const mov = await MovimientoBancoTesoreria.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
     if (!mov) throw new Error("Movimiento bancario no encontrado");
+
+    // ============================================================
+// ECHEQ EMITIDO ACREDITADO
+// REVERTIR EXCLUSIVAMENTE SU IMPACTO BANCARIO
+// ============================================================
+
+if (
+  String(mov.referencia_tipo || "")
+    .trim()
+    .toLowerCase() === "echeqemitido"
+) {
+
+  const ech =
+    await validarAcreditacionEcheqBanco(mov, t);
+
+  const normalizar = (valor) =>
+    String(valor || "").trim().toLowerCase();
+
+  // ==========================================================
+  // 1. VERIFICAR REFERENCIAS FINANCIERAS ADICIONALES
+  // ==========================================================
+
+  const [
+    movimientosCtaCte,
+    pagosProgramados,
+    gastosEstimados,
+  ] = await Promise.all([
+
+    MovimientoCtaCteProveedor.findAll({
+      where: {
+        [Op.or]: [
+          { referencia_id: mov.id },
+          { origen_id: mov.id },
+        ],
+      },
+      transaction: t,
+    }),
+
+    PagoProgramadoTesoreria.findAll({
+      where: {
+        movimiento_id: {
+          [Op.in]: [mov.id, ech.id],
+        },
+      },
+      transaction: t,
+    }),
+
+    GastoEstimadoPago.findAll({
+      where: {
+        referencia_id: mov.id,
+      },
+      transaction: t,
+    }),
+
+  ]);
+
+  const tieneCtaCteDirecta =
+    movimientosCtaCte.some(registro =>
+      (
+        normalizar(registro.referencia_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.referencia_id) === Number(mov.id)
+      ) ||
+      (
+        normalizar(registro.origen_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.origen_id) === Number(mov.id)
+      )
+    );
+
+  const tienePagoProgramado =
+    pagosProgramados.some(registro =>
+      (
+        normalizar(registro.movimiento_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.movimiento_id) === Number(mov.id)
+      ) ||
+      (
+        normalizar(registro.movimiento_tipo) ===
+          "echeqemitido" &&
+        Number(registro.movimiento_id) === Number(ech.id)
+      )
+    );
+
+  const tieneGastoEstimado =
+    gastosEstimados.some(registro =>
+      normalizar(registro.referencia_tipo) ===
+        "movimientobancotesoreria"
+    );
+
+  if (
+    tieneCtaCteDirecta ||
+    tienePagoProgramado ||
+    tieneGastoEstimado
+  ) {
+
+    await t.rollback();
+
+    return res.status(409).json({
+      error:
+        "La acreditación posee vinculaciones financieras adicionales que requieren una reversión específica.",
+
+      vinculaciones: {
+        cuentaCorriente: tieneCtaCteDirecta,
+        pagoProgramado: tienePagoProgramado,
+        gastoEstimado: tieneGastoEstimado,
+      },
+    });
+  }
+
+  // ==========================================================
+  // 2. DEVOLVER EL ECHEQ A ESTADO EMITIDO
+  // ==========================================================
+
+  await ech.update(
+    {
+      estado: "emitido",
+    },
+    {
+      transaction: t,
+    }
+  );
+
+  // ==========================================================
+  // 3. ELIMINAR EXCLUSIVAMENTE EL MOVIMIENTO BANCARIO
+  // ==========================================================
+
+  await mov.destroy({
+    transaction: t,
+  });
+
+  // ==========================================================
+  // 4. CONFIRMAR TRANSACCIÓN
+  // ==========================================================
+
+  await t.commit();
+
+  return res.json({
+    ok: true,
+
+    mensaje:
+      "Acreditación bancaria revertida. El eCheq volvió a estado emitido y se conservaron sus vinculaciones financieras.",
+
+    movimiento_eliminado_id: id,
+
+    echeq_id: ech.id,
+
+    echeq_estado: "emitido",
+  });
+}
 
     // ============================================================
     // VALIDAR SI EL MOVIMIENTO PUEDE SER ELIMINADO
@@ -1311,136 +1606,6 @@ export const eliminarMovimientoBancoTesoreria = async (req, res) => {
         await mov.destroy({ transaction: t });
         if (t && !t.finished) await t.commit();
         return res.json({ ok: true, mensaje: "Adelanto y movimiento bancario eliminados correctamente." });
-      }
-
-      // ============================================================
-      // ECHEQ ACREDITADO → REVERTIR ACREDITACIÓN BANCARIA
-      // ============================================================
-
-      if (
-        refTipo === "echeqemitido" &&
-        mov.referencia_id
-      ) {
-
-        console.log(
-          "   • ECHEQ acreditado → revertir:",
-          mov.referencia_id
-        );
-
-
-        const ech =
-          await EcheqEmitido.findByPk(
-            mov.referencia_id,
-            {
-              transaction: t,
-              lock: t.LOCK.UPDATE,
-            }
-          );
-
-
-        /*
-         * El movimiento bancario declara expresamente que
-         * proviene de un EcheqEmitido.
-         *
-         * Si el eCheq no existe, tenemos una inconsistencia
-         * de integridad y no debemos continuar.
-         */
-        if (!ech) {
-          throw new Error(
-            `No se encontró el EcheqEmitido #${mov.referencia_id} asociado al movimiento bancario.`
-          );
-        }
-
-
-        /*
-         * Tampoco debemos eliminar silenciosamente el
-         * movimiento bancario de un eCheq ya anulado.
-         */
-        if (ech.anulado) {
-          throw new Error(
-            "El eCheq asociado se encuentra anulado. No se puede revertir automáticamente su acreditación bancaria."
-          );
-        }
-
-
-        /*
-         * El estado esperado es "acreditado".
-         *
-         * Si tiene otro estado, detenernos evita modificar
-         * una cadena financiera inconsistente.
-         */
-        if (
-          String(ech.estado || "")
-            .trim()
-            .toLowerCase() !== "acreditado"
-        ) {
-          throw new Error(
-            `El eCheq asociado se encuentra en estado "${ech.estado}". Se esperaba estado "acreditado".`
-          );
-        }
-
-
-        /*
-         * ========================================================
-         * 1. EL ECHEQ VUELVE A ESTADO EMITIDO
-         * ========================================================
-         *
-         * IMPORTANTE:
-         *
-         * NO anulamos el eCheq.
-         * NO tocamos el PagoProgramadoTesoreria.
-         * NO tocamos el ComprobanteEgreso.
-         * NO tocamos la OrdenPago.
-         *
-         * Solamente estamos revirtiendo su impacto bancario.
-         */
-
-        await ech.update(
-          {
-            estado:
-              "emitido",
-          },
-          {
-            transaction: t,
-          }
-        );
-
-
-        /*
-         * ========================================================
-         * 2. ELIMINAR MOVIMIENTO BANCARIO
-         * ========================================================
-         */
-
-        await mov.destroy({
-          transaction: t,
-        });
-
-
-        /*
-         * ========================================================
-         * 3. COMMIT
-         * ========================================================
-         */
-
-        if (
-          t &&
-          !t.finished
-        ) {
-          await t.commit();
-        }
-
-
-        return res.json({
-          ok:
-            true,
-
-          mensaje:
-            "Acreditación bancaria del eCheq revertida. El eCheq volvió a estado emitido.",
-
-          echeq:
-            ech,
-        });
       }
 
       // 🔁 PRIORIDAD: Orden de Pago
@@ -4712,6 +4877,230 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
         error: "Movimiento no encontrado",
       });
     }
+
+    // ============================================================
+// EXCEPCIÓN: EDITAR FECHA DE ACREDITACIÓN BANCARIA DE ECHEQ
+// ============================================================
+
+const esAcreditacionEcheqBanco =
+  String(row.referencia_tipo || "")
+    .trim()
+    .toLowerCase() === "echeqemitido";
+
+if (esAcreditacionEcheqBanco) {
+
+  const body = req.body || {};
+
+  // ==========================================================
+  // 1. SOLAMENTE SE PERMITE MODIFICAR LA FECHA
+  // ==========================================================
+
+  const camposRecibidos = Object.keys(body);
+
+  if (
+    camposRecibidos.length !== 1 ||
+    !camposRecibidos.includes("fecha")
+  ) {
+
+    await t.rollback();
+
+    return res.status(400).json({
+      error:
+        "En acreditaciones bancarias de eCheqs solamente se permite modificar la fecha.",
+    });
+  }
+
+  // ==========================================================
+  // 2. VALIDAR FECHA
+  // ==========================================================
+
+  const fechaNueva =
+    String(body.fecha || "").trim();
+
+  const fechaValida =
+    /^\d{4}-\d{2}-\d{2}$/.test(fechaNueva) &&
+    !Number.isNaN(
+      Date.parse(`${fechaNueva}T00:00:00Z`)
+    ) &&
+    new Date(`${fechaNueva}T00:00:00Z`)
+      .toISOString()
+      .slice(0, 10) === fechaNueva;
+
+  if (!fechaValida) {
+
+    await t.rollback();
+
+    return res.status(400).json({
+      error: "La fecha ingresada no es válida.",
+    });
+  }
+
+  // ==========================================================
+  // 3. VALIDAR INTEGRIDAD DE LA ACREDITACIÓN
+  // ==========================================================
+
+  let ech;
+
+  try {
+
+    ech = await validarAcreditacionEcheqBanco(row, t);
+
+  } catch (error) {
+
+    await t.rollback();
+
+    return res.status(409).json({
+      error: error.message,
+    });
+  }
+
+  // ==========================================================
+  // 4. VALIDAR FECHA RESPECTO A LA EMISIÓN DEL ECHEQ
+  // ==========================================================
+
+  const fechaEmision =
+    String(ech.fecha_emision || "").slice(0, 10);
+
+  if (
+    fechaEmision &&
+    fechaNueva < fechaEmision
+  ) {
+
+    await t.rollback();
+
+    return res.status(400).json({
+      error:
+        "La fecha de acreditación no puede ser anterior a la fecha de emisión del eCheq.",
+    });
+  }
+
+  // ==========================================================
+  // 5. VERIFICAR VINCULACIONES DIRECTAS ADICIONALES
+  // ==========================================================
+
+  const normalizar = (valor) =>
+    String(valor || "").trim().toLowerCase();
+
+  const [
+    movimientosCtaCte,
+    pagosProgramados,
+    gastosEstimados,
+  ] = await Promise.all([
+
+    MovimientoCtaCteProveedor.findAll({
+      where: {
+        [Op.or]: [
+          { referencia_id: row.id },
+          { origen_id: row.id },
+        ],
+      },
+      transaction: t,
+    }),
+
+    PagoProgramadoTesoreria.findAll({
+      where: {
+        movimiento_id: {
+          [Op.in]: [row.id, ech.id],
+        },
+      },
+      transaction: t,
+    }),
+
+    GastoEstimadoPago.findAll({
+      where: {
+        referencia_id: row.id,
+      },
+      transaction: t,
+    }),
+
+  ]);
+
+  const tieneCtaCteDirecta =
+    movimientosCtaCte.some(registro =>
+      (
+        normalizar(registro.referencia_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.referencia_id) === Number(row.id)
+      ) ||
+      (
+        normalizar(registro.origen_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.origen_id) === Number(row.id)
+      )
+    );
+
+  const tienePagoProgramado =
+    pagosProgramados.some(registro =>
+      (
+        normalizar(registro.movimiento_tipo) ===
+          "movimientobancotesoreria" &&
+        Number(registro.movimiento_id) === Number(row.id)
+      ) ||
+      (
+        normalizar(registro.movimiento_tipo) ===
+          "echeqemitido" &&
+        Number(registro.movimiento_id) === Number(ech.id)
+      )
+    );
+
+  const tieneGastoEstimado =
+    gastosEstimados.some(registro =>
+      normalizar(registro.referencia_tipo) ===
+        "movimientobancotesoreria"
+    );
+
+  if (
+    tieneCtaCteDirecta ||
+    tienePagoProgramado ||
+    tieneGastoEstimado
+  ) {
+
+    await t.rollback();
+
+    return res.status(409).json({
+      error:
+        "La acreditación posee vinculaciones financieras adicionales que requieren una modificación específica.",
+
+      vinculaciones: {
+        cuentaCorriente: tieneCtaCteDirecta,
+        pagoProgramado: tienePagoProgramado,
+        gastoEstimado: tieneGastoEstimado,
+      },
+    });
+  }
+
+  // ==========================================================
+  // 6. ACTUALIZAR EXCLUSIVAMENTE LA FECHA BANCARIA
+  // ==========================================================
+
+  await row.update(
+    {
+      fecha: fechaNueva,
+    },
+    {
+      transaction: t,
+    }
+  );
+
+  // ==========================================================
+  // 7. CONFIRMAR TRANSACCIÓN
+  // ==========================================================
+
+  await t.commit();
+
+  return res.json({
+    ok: true,
+
+    mensaje:
+      "Fecha de acreditación bancaria del eCheq actualizada correctamente.",
+
+    movimiento: row,
+
+    echeq_id: ech.id,
+
+    echeq_estado: ech.estado,
+  });
+}
 
     // ============================================================
     // EXCEPCIÓN: EDITAR FECHA DE PAGO PROGRAMADO ACREDITADO EN BANCO

@@ -1141,6 +1141,44 @@ export async function acreditarEcheq(req, res) {
       );
     }
 
+    // ============================================================
+    // VALIDAR ESTADO DEL ECHEQ
+    // ============================================================
+
+    const estadoEcheq =
+      String(ech.estado || "").trim().toLowerCase();
+
+    if (
+      !["emitido", "acreditado"].includes(estadoEcheq)
+    ) {
+      throw new Error(
+        `No se puede acreditar un eCheq en estado "${ech.estado}".`
+      );
+    }
+
+    // ============================================================
+    // VALIDAR DATOS FINANCIEROS DEL ECHEQ
+    // ============================================================
+
+    const importeEcheq = Number(ech.importe);
+
+    if (
+      !Number.isFinite(importeEcheq) ||
+      importeEcheq <= 0
+    ) {
+      throw new Error(
+        "El importe del eCheq no es válido."
+      );
+    }
+
+    if (
+      ech.empresa_id == null ||
+      ech.banco_id == null
+    ) {
+      throw new Error(
+        "El eCheq no tiene una empresa o cuenta bancaria asignada."
+      );
+    }
 
     /*
      * ==================================================
@@ -1151,23 +1189,96 @@ export async function acreditarEcheq(req, res) {
      * que materializó este eCheq.
      */
 
-    const movPrev =
-      await MovimientoBancoTesoreria.findOne({
+    const movimientosRelacionados =
+      await MovimientoBancoTesoreria.findAll({
         where: {
-          referencia_tipo:
-            "EcheqEmitido",
-
-          referencia_id:
-            ech.id,
-
-          anulado:
-            false,
+          referencia_id: ech.id,
         },
-
         transaction: t,
-        lock: t.LOCK.UPDATE,
       });
 
+    const acreditacionesActivas =
+      movimientosRelacionados.filter(mov =>
+
+        String(mov.referencia_tipo || "")
+          .trim()
+          .toLowerCase() === "echeqemitido" &&
+
+        mov.anulado !== true
+      );
+
+    // ============================================================
+    // CONTROLAR ACREDITACIONES DUPLICADAS
+    // ============================================================
+
+    if (acreditacionesActivas.length > 1) {
+      throw new Error(
+        "El eCheq posee más de una acreditación bancaria activa."
+      );
+    }
+
+    const movPrev =
+      acreditacionesActivas[0] || null;
+
+    // ============================================================
+    // VALIDAR ACREDITACIÓN EXISTENTE
+    // ============================================================
+
+    if (movPrev) {
+
+      const importeBancoCentavos =
+        Math.round(Number(movPrev.monto) * 100);
+
+      const importeEcheqCentavos =
+        Math.round(importeEcheq * 100);
+
+      if (
+        String(movPrev.tipo || "")
+          .trim()
+          .toLowerCase() !== "egreso" ||
+
+        Number(movPrev.empresa_id) !==
+        Number(ech.empresa_id) ||
+
+        Number(movPrev.banco_id) !==
+        Number(ech.banco_id) ||
+
+        importeBancoCentavos !==
+        importeEcheqCentavos ||
+
+        movPrev.comprobanteingreso_id != null ||
+
+        (
+          movPrev.ordenpago_id != null &&
+          Number(movPrev.ordenpago_id) !==
+          Number(ech.ordenpago_id)
+        ) ||
+
+        (
+          movPrev.comprobanteegreso_id != null &&
+          Number(movPrev.comprobanteegreso_id) !==
+          Number(ech.comprobanteegreso_id)
+        )
+      ) {
+
+        throw new Error(
+          "La acreditación bancaria existente presenta inconsistencias con el eCheq."
+        );
+      }
+    }
+
+    // ============================================================
+    // CONTROLAR ESTADO ACREDITADO SIN MOVIMIENTO BANCARIO
+    // ============================================================
+
+    if (
+      estadoEcheq === "acreditado" &&
+      !movPrev
+    ) {
+      throw new Error(
+        "El eCheq figura acreditado pero no posee un movimiento bancario activo. Verifique su situación antes de continuar."
+      );
+    }
 
     if (movPrev) {
 
@@ -1209,11 +1320,41 @@ export async function acreditarEcheq(req, res) {
      * ==================================================
      */
 
-    const fechaMov =
-      fecha_acreditacion ||
-      ech.fecha_vencimiento ||
-      ech.fecha_emision;
+const fechaMov = String(
+  fecha_acreditacion ||
+  ech.fecha_vencimiento ||
+  ech.fecha_emision ||
+  ""
+).trim();
 
+const fechaValida =
+  /^\d{4}-\d{2}-\d{2}$/.test(fechaMov) &&
+
+  !Number.isNaN(
+    Date.parse(`${fechaMov}T00:00:00Z`)
+  ) &&
+
+  new Date(`${fechaMov}T00:00:00Z`)
+    .toISOString()
+    .slice(0, 10) === fechaMov;
+
+if (!fechaValida) {
+  throw new Error(
+    "La fecha de acreditación no es válida."
+  );
+}
+
+const fechaEmision =
+  String(ech.fecha_emision || "").slice(0, 10);
+
+if (
+  fechaEmision &&
+  fechaMov < fechaEmision
+) {
+  throw new Error(
+    "La fecha de acreditación no puede ser anterior a la emisión del eCheq."
+  );
+}
 
     /*
      * ==================================================
