@@ -2960,7 +2960,7 @@ export const acreditarPagoProgramado = async (req, res) => {
               pago.proyecto_id || null,
 
             comprobanteegreso_id:
-              pago.comprobanteegreso_id || null, 
+              pago.comprobanteegreso_id || null,
 
             estado:
               "pendiente",
@@ -3081,6 +3081,20 @@ export const eliminarPagoProgramado = async (req, res) => {
 
     const comprobantesARecalcular =
       new Set();
+    // ============================================================
+    // DATOS PARA RESTABLECER DEUDA EN CUENTA CORRIENTE
+    // ============================================================
+
+    const comprobanteDirectoId =
+      Number(pago.comprobanteegreso_id || 0);
+
+    const importeProgramadoCentavos =
+      Math.round(Number(pago.monto || 0) * 100);
+
+    const importesRecuperadosPorComprobante =
+      new Map();
+
+    const cargosGenerados = [];
 
 
     if (
@@ -3126,8 +3140,7 @@ export const eliminarPagoProgramado = async (req, res) => {
               pago.id,
 
             anulado: {
-              [Op.not]:
-                true,
+              [Op.or]: [false, null],
             },
           },
 
@@ -3195,8 +3208,7 @@ export const eliminarPagoProgramado = async (req, res) => {
                   "cargo",
 
                 anulado: {
-                  [Op.not]:
-                    true,
+                  [Op.or]: [false, null],
                 },
               },
 
@@ -3210,19 +3222,40 @@ export const eliminarPagoProgramado = async (req, res) => {
             });
 
 
-          for (
-            const cargo
-            of cargos
-          ) {
+          for (const cargo of cargos) {
 
-            if (
-              cargo.comprobanteegreso_id
-            ) {
+            if (cargo.comprobanteegreso_id) {
 
-              comprobantesARecalcular.add(
-                Number(
-                  cargo.comprobanteegreso_id
-                )
+              const compId =
+                Number(cargo.comprobanteegreso_id);
+
+              comprobantesARecalcular.add(compId);
+
+              // Importe que recuperará este cargo al eliminar
+              // las aplicaciones del pago programado.
+
+              const importeRecuperadoCentavos =
+                aplicaciones
+                  .filter(
+                    aplicacion =>
+                      Number(aplicacion.cargo_id) ===
+                      Number(cargo.id)
+                  )
+                  .reduce(
+                    (acc, aplicacion) =>
+                      acc +
+                      Math.round(
+                        Number(aplicacion.importe || 0) * 100
+                      ),
+                    0
+                  );
+
+              const importeAnterior =
+                importesRecuperadosPorComprobante.get(compId) || 0;
+
+              importesRecuperadosPorComprobante.set(
+                compId,
+                importeAnterior + importeRecuperadoCentavos
               );
             }
           }
@@ -3441,7 +3474,142 @@ export const eliminarPagoProgramado = async (req, res) => {
       }
     );
 
+    // ============================================================
+    // 7.1 RESTABLECER DEUDA EN CUENTA CORRIENTE
+    //
+    // Si el pago programado estaba asociado directamente
+    // a un comprobante, debemos restituir el importe que
+    // no estaba representado mediante cargos existentes.
+    //
+    // No duplicamos los importes recuperados mediante
+    // la eliminación de aplicaciones de Cta.Cte.
+    // ============================================================
 
+    if (
+      pago.tipo !== "anticipo" &&
+      comprobanteDirectoId > 0 &&
+      pago.proveedor_id
+    ) {
+
+      const importeRecuperadoCentavos =
+        importesRecuperadosPorComprobante.get(
+          comprobanteDirectoId
+        ) || 0;
+
+      const importeRecuperadoOtrosComprobantes =
+        Array.from(
+          importesRecuperadosPorComprobante.entries()
+        )
+          .filter(
+            ([compId]) =>
+              compId !== comprobanteDirectoId
+          )
+          .reduce(
+            (acc, [, importe]) => acc + importe,
+            0
+          );
+
+      // Evitar asignar al comprobante directo importes
+      // que correspondían a otros comprobantes.
+
+      const importeNuevoCargoCentavos =
+        Math.max(
+          0,
+          importeProgramadoCentavos -
+          importeRecuperadoCentavos -
+          importeRecuperadoOtrosComprobantes
+        );
+
+      if (importeNuevoCargoCentavos > 0) {
+
+        const comp =
+          await ComprobanteEgreso.findByPk(
+            comprobanteDirectoId,
+            {
+              transaction: t,
+              lock: t.LOCK.UPDATE,
+            }
+          );
+
+        if (!comp) {
+          throw new Error(
+            "No se encontró el comprobante asociado al pago programado."
+          );
+        }
+
+        if (
+          Number(comp.proveedor_id) !==
+          Number(pago.proveedor_id)
+        ) {
+          throw new Error(
+            "El proveedor del comprobante no coincide con el pago programado."
+          );
+        }
+
+        const importeNuevoCargo =
+          importeNuevoCargoCentavos / 100;
+
+        const nuevoCargo =
+          await MovimientoCtaCteProveedor.create(
+            {
+              proveedor_id: comp.proveedor_id,
+
+              empresa_id:
+                comp.empresa_id ?? pago.empresa_id,
+
+              fecha:
+                comp.fechacomprobante ||
+                new Date().toISOString().slice(0, 10),
+
+              fecha_pago: null,
+
+              descripcion:
+                `Saldo pendiente comprobante ${comp.nrocomprobante || comp.id
+                } - Anulación pago programado #${pago.id}`,
+
+              tipo: "cargo",
+
+              importe: importeNuevoCargo,
+
+              origen_tipo: "ComprobanteEgreso",
+
+              origen_id: comp.id,
+
+              comprobanteegreso_id: comp.id,
+
+              ordenpago_id: null,
+
+              formapago_id: null,
+
+              categoriaegreso_id:
+                pago.categoriaegreso_id ?? null,
+
+              referencia_tipo: null,
+
+              referencia_id: null,
+
+              anulado: false,
+            },
+            {
+              transaction: t,
+            }
+          );
+
+        cargosGenerados.push({
+          id: nuevoCargo.id,
+
+          comprobanteegreso_id: comp.id,
+
+          proveedor_id: comp.proveedor_id,
+
+          importe: importeNuevoCargo,
+        });
+
+        comprobantesARecalcular.add(
+          Number(comp.id)
+        );
+      }
+    }
     // ============================================================
     // 8. RECALCULAR COMPROBANTES
     //
@@ -3503,6 +3671,9 @@ export const eliminarPagoProgramado = async (req, res) => {
 
       comprobantes:
         comprobantesActualizados,
+
+      cargosGenerados:
+        cargosGenerados,
     });
 
   } catch (error) {

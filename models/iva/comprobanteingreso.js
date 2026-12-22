@@ -84,6 +84,11 @@ const ComprobanteIngreso = sequelize.define("ComprobanteIngreso", {
     allowNull: true,
     defaultValue: false,
   },
+  percepcion_iibb: {
+    type: DataTypes.DECIMAL(12, 2),
+    allowNull: true,
+    defaultValue: null,
+  },
 }, {
   timestamps: false,
   freezeTableName: true,

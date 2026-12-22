@@ -671,105 +671,13 @@ export const actualizarComprobanteEgreso = async (req, res) => {
          * una aplicación a Cuenta Corriente.
          */
 
-        if (
-          asociadoDirectamente &&
-          aplicacionesEsteComprobante.length === 0
-        ) {
+        // --------------------------------------------------------
+        // 4.6 DESASOCIACIÓN DIRECTA SIN GENERAR CARGO
+        // --------------------------------------------------------
 
-          const montoDesasociado =
-            Number(
-              pagoProgramado.monto ||
-              0
-            );
-
-
-          if (
-            !Number.isFinite(
-              montoDesasociado
-            ) ||
-            montoDesasociado <= 0
-          ) {
-
-            throw new Error(
-              `El Pago Programado #${pagoProgramadoId} posee un monto inválido para generar la deuda.`
-            );
-          }
-
-
-          const nuevoCargo =
-            await MovimientoCtaCteProveedor.create(
-              {
-
-                proveedor_id:
-                  comp.proveedor_id ||
-                  pagoProgramado.proveedor_id ||
-                  null,
-
-                empresa_id:
-                  comp.empresa_id ||
-                  pagoProgramado.empresa_id ||
-                  null,
-
-                fecha:
-                  comp.fechacomprobante ||
-                  new Date()
-                    .toISOString()
-                    .slice(0, 10),
-
-                fecha_pago:
-                  null,
-
-                descripcion:
-                  `Desasociación Pago Programado #${pagoProgramado.id} - Comprobante ${comp.nrocomprobante || comp.id}`,
-
-                tipo:
-                  "cargo",
-
-                importe:
-                  montoDesasociado,
-
-                origen_tipo:
-                  "ComprobanteEgreso",
-
-                origen_id:
-                  comp.id,
-
-                comprobanteegreso_id:
-                  comp.id,
-
-                anulado:
-                  false,
-
-                ordenpago_id:
-                  null,
-
-                formapago_id:
-                  null,
-              },
-              {
-                transaction: t,
-              }
-            );
-
-
-          /*
-           * Incorporamos el nuevo cargo al conjunto.
-           *
-           * Esto es importante si en esta misma operación
-           * se desasocian varios PP.
-           */
-          cargoIds.push(
-            Number(
-              nuevoCargo.id
-            )
-          );
-
-
-          comprobantesAfectados.add(
-            Number(comp.id)
-          );
+        if (asociadoDirectamente) {
+          comprobantesAfectados.add(Number(comp.id));
         }
-
 
         // --------------------------------------------------------
         // 4.7 BUSCAR TODAS LAS APLICACIONES DEL PP

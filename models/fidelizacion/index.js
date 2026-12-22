@@ -10,7 +10,7 @@ import PuntoComercioMovimiento from "./puntoComercioMovimientoModel.js";
 import PremioComercio from "./premioComercioModel.js";
 import CanjePremioComercio from "./canjePremioComercioModel.js";
 import AlertaFraude from "./alertaFraudeModel.js";
-
+import CampaniaComercio from "./campaniaComercioModel.js";
 const initFidelizacionAssociations = () => {
   ComercioAsociado.hasMany(ComercioQr, {
     foreignKey: "comercio_id",
@@ -20,6 +20,44 @@ const initFidelizacionAssociations = () => {
   ComercioQr.belongsTo(ComercioAsociado, {
     foreignKey: "comercio_id",
     as: "comercio",
+  });
+
+  // =====================================================
+  // ASIGNACIÓN DE CAMPAÑAS A COMERCIOS
+  // =====================================================
+
+  CampaniaFidelizacion.hasMany(CampaniaComercio, {
+    foreignKey: "campania_id",
+    as: "asignacionesComercios",
+  });
+
+  CampaniaComercio.belongsTo(CampaniaFidelizacion, {
+    foreignKey: "campania_id",
+    as: "campania",
+  });
+
+  ComercioAsociado.hasMany(CampaniaComercio, {
+    foreignKey: "comercio_id",
+    as: "asignacionesCampanias",
+  });
+
+  CampaniaComercio.belongsTo(ComercioAsociado, {
+    foreignKey: "comercio_id",
+    as: "comercio",
+  });
+
+  CampaniaFidelizacion.belongsToMany(ComercioAsociado, {
+    through: CampaniaComercio,
+    foreignKey: "campania_id",
+    otherKey: "comercio_id",
+    as: "comerciosAsignados",
+  });
+
+  ComercioAsociado.belongsToMany(CampaniaFidelizacion, {
+    through: CampaniaComercio,
+    foreignKey: "comercio_id",
+    otherKey: "campania_id",
+    as: "campaniasAsignadas",
   });
 
   ComercioAsociado.hasMany(ParticipacionCliente, {
@@ -253,6 +291,7 @@ export {
   ComercioAsociado,
   ComercioQr,
   CampaniaFidelizacion,
+  CampaniaComercio,
   PremioCliente,
   ClienteFidelizacion,
   ParticipacionCliente,

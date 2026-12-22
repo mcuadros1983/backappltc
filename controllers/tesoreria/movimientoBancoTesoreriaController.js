@@ -547,12 +547,176 @@ export const eliminarMovimientoBancoTesoreria = async (req, res) => {
     // VALIDAR SI EL MOVIMIENTO PUEDE SER ELIMINADO
     // ============================================================
 
-    if (mov.referencia_id != null) {
+    const permiteRevertirProgramado =
+      !mov.anulado &&
+      mov.tipo === "egreso" &&
+      mov.referencia_id != null &&
+      String(mov.referencia_tipo || "")
+        .trim()
+        .toLowerCase() === "pagoprogramadotesoreria";
+
+    // ============================================================
+    // EGRESO BANCARIO INDEPENDIENTE CON ORDEN DE PAGO PROPIA
+    // ============================================================
+
+    let permiteEliminarOrdenPropia = false;
+
+    const esCandidatoOrdenPropia =
+      !mov.anulado &&
+      mov.tipo === "egreso" &&
+      mov.ordenpago_id != null &&
+      mov.referencia_id != null &&
+      mov.comprobanteegreso_id == null &&
+      mov.comprobanteingreso_id == null &&
+      String(mov.referencia_tipo || "")
+        .trim()
+        .toLowerCase() === "ordenpago" &&
+      Number(mov.referencia_id) === Number(mov.ordenpago_id);
+
+    if (esCandidatoOrdenPropia) {
+
+      const ordenPropia = await OrdenPago.findByPk(
+        mov.ordenpago_id,
+        {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        }
+      );
+
+      const ordenValida =
+        ordenPropia &&
+        ordenPropia.estado === "pendiente_aplicacion" &&
+        ordenPropia.origen === "egreso_varios_banco" &&
+        ordenPropia.comprobanteegreso_id == null &&
+        Number(ordenPropia.empresa_id) === Number(mov.empresa_id) &&
+        Math.round(Number(ordenPropia.total) * 100) ===
+        Math.round(Number(mov.monto) * 100);
+
+      if (ordenValida) {
+
+        const ordenId = ordenPropia.id;
+
+        const [
+          otrosMovimientosBanco,
+          movimientosCaja,
+          echeqs,
+          tarjetas,
+          pagosProgramados,
+          movimientosCtaCte,
+          gastosEstimados,
+        ] = await Promise.all([
+
+          MovimientoBancoTesoreria.count({
+            where: {
+              ordenpago_id: ordenId,
+              id: { [Op.ne]: mov.id },
+            },
+            transaction: t,
+          }),
+
+          MovimientoCajaTesoreria.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          EcheqEmitido.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          PagoTarjetaCredito.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          PagoProgramadoTesoreria.count({
+            where: {
+              [Op.or]: [
+                { ordenpago_id: ordenId },
+                {
+                  movimiento_tipo: "MovimientoBancoTesoreria",
+                  movimiento_id: mov.id,
+                },
+              ],
+            },
+            transaction: t,
+          }),
+
+          MovimientoCtaCteProveedor.count({
+            where: {
+              [Op.or]: [
+                {
+                  ordenpago_id: ordenId,
+                },
+                {
+                  referencia_tipo: "MovimientoBancoTesoreria",
+                  referencia_id: mov.id,
+                },
+                {
+                  origen_tipo: "OrdenPago",
+                  origen_id: ordenId,
+                },
+                {
+                  referencia_tipo: "OrdenPago",
+                  referencia_id: ordenId,
+                },
+              ],
+            },
+            transaction: t,
+          }),
+
+          GastoEstimadoPago.count({
+            where: {
+              referencia_tipo: "MovimientoBancoTesoreria",
+              referencia_id: mov.id,
+            },
+            transaction: t,
+          }),
+
+        ]);
+
+        permiteEliminarOrdenPropia =
+          otrosMovimientosBanco === 0 &&
+          movimientosCaja === 0 &&
+          echeqs === 0 &&
+          tarjetas === 0 &&
+          pagosProgramados === 0 &&
+          movimientosCtaCte === 0 &&
+          gastosEstimados === 0;
+      }
+
+      if (!permiteEliminarOrdenPropia) {
+
+        await t.rollback();
+
+        return res.status(409).json({
+          error:
+            "La orden de pago no reúne las condiciones para eliminar este movimiento bancario de forma independiente.",
+        });
+      }
+    }
+
+    // ============================================================
+    // RESTRICCIÓN GENERAL
+    // ============================================================
+
+    if (
+      mov.referencia_id != null &&
+      !permiteRevertirProgramado &&
+      !permiteEliminarOrdenPropia
+    ) {
 
       await t.rollback();
 
       return res.status(409).json({
-        error: "No se puede eliminar un movimiento bancario que tiene una referencia asociada.",
+        error:
+          "No se puede eliminar un movimiento bancario que tiene una referencia asociada.",
       });
     }
 
@@ -4550,6 +4714,212 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
     }
 
     // ============================================================
+    // EXCEPCIÓN: EDITAR FECHA DE PAGO PROGRAMADO ACREDITADO EN BANCO
+    // ============================================================
+
+    const esPagoProgramadoBanco =
+      !row.anulado &&
+      row.tipo === "egreso" &&
+      row.referencia_id != null &&
+      String(row.referencia_tipo || "")
+        .trim()
+        .toLowerCase() === "pagoprogramadotesoreria";
+
+    if (esPagoProgramadoBanco) {
+
+      const body = req.body || {};
+
+      // Solamente se permite modificar la fecha.
+      const camposRecibidos = Object.keys(body);
+
+      if (
+        camposRecibidos.length !== 1 ||
+        !camposRecibidos.includes("fecha")
+      ) {
+
+        await t.rollback();
+
+        return res.status(400).json({
+          error:
+            "En movimientos de pagos programados solamente se permite modificar la fecha.",
+        });
+      }
+
+      const fechaNueva =
+        String(body.fecha || "").trim();
+
+      // Validar formato y existencia de la fecha.
+      const fechaValida =
+        /^\d{4}-\d{2}-\d{2}$/.test(fechaNueva) &&
+        !Number.isNaN(
+          Date.parse(`${fechaNueva}T00:00:00Z`)
+        ) &&
+        new Date(`${fechaNueva}T00:00:00Z`)
+          .toISOString()
+          .slice(0, 10) === fechaNueva;
+
+      if (!fechaValida) {
+
+        await t.rollback();
+
+        return res.status(400).json({
+          error: "La fecha ingresada no es válida.",
+        });
+      }
+
+      // ==========================================================
+      // 1. BUSCAR Y VALIDAR EL PAGO PROGRAMADO
+      // ==========================================================
+
+      const pagoProgramado =
+        await PagoProgramadoTesoreria.findByPk(
+          row.referencia_id,
+          {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          }
+        );
+
+      if (!pagoProgramado) {
+
+        await t.rollback();
+
+        return res.status(404).json({
+          error: "Pago programado no encontrado.",
+        });
+      }
+
+      if (
+        pagoProgramado.estado !== "acreditado" ||
+        pagoProgramado.medio !== "banco" ||
+        pagoProgramado.movimiento_tipo !==
+        "MovimientoBancoTesoreria" ||
+        Number(pagoProgramado.movimiento_id) !==
+        Number(row.id) ||
+        Number(pagoProgramado.empresa_id) !==
+        Number(row.empresa_id)
+      ) {
+
+        await t.rollback();
+
+        return res.status(409).json({
+          error:
+            "El movimiento bancario no coincide con la acreditación del pago programado.",
+        });
+      }
+
+      // ==========================================================
+      // 2. BUSCAR ABONOS DE CUENTA CORRIENTE RELACIONADOS
+      // ==========================================================
+
+      const abonos =
+        await MovimientoCtaCteProveedor.findAll({
+          where: {
+            tipo: "abono",
+
+            empresa_id: row.empresa_id,
+
+            proveedor_id: pagoProgramado.proveedor_id,
+
+            referencia_tipo: "MovimientoBancoTesoreria",
+
+            referencia_id: row.id,
+
+            anulado: {
+              [Op.or]: [false, null],
+            },
+          },
+
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+
+      // ==========================================================
+      // 3. ACTUALIZAR MOVIMIENTO BANCARIO
+      // ==========================================================
+
+      await row.update(
+        {
+          fecha: fechaNueva,
+        },
+        {
+          transaction: t,
+        }
+      );
+
+      // ==========================================================
+      // 4. ACTUALIZAR FECHA DE ACREDITACIÓN DEL PROGRAMADO
+      // ==========================================================
+
+      await pagoProgramado.update(
+        {
+          fecha_acreditacion: fechaNueva,
+        },
+        {
+          transaction: t,
+        }
+      );
+
+      // ==========================================================
+      // 5. ACTUALIZAR FECHA DE LOS ABONOS
+      // ==========================================================
+
+      for (const abono of abonos) {
+
+        const datosAbono = {
+          fecha_pago: fechaNueva,
+        };
+
+        const esAnticipoOriginal =
+          pagoProgramado.tipo === "anticipo" &&
+          pagoProgramado.movimiento_ctacte_id != null &&
+          Number(abono.id) ===
+          Number(pagoProgramado.movimiento_ctacte_id);
+
+        const esAbonoDisponible =
+          abono.origen_tipo === "OrdenPago" &&
+          String(abono.descripcion || "")
+            .startsWith("Pago programado disponible OP #");
+
+        // Estos abonos fueron fechados al acreditar el pago.
+        if (esAnticipoOriginal || esAbonoDisponible) {
+
+          datosAbono.fecha = fechaNueva;
+        }
+
+        await abono.update(
+          datosAbono,
+          {
+            transaction: t,
+          }
+        );
+      }
+
+      // ==========================================================
+      // 6. CONFIRMAR TRANSACCIÓN
+      // ==========================================================
+
+      await t.commit();
+
+      return res.json({
+        ok: true,
+
+        mensaje:
+          "Fecha del movimiento bancario actualizada correctamente.",
+
+        movimiento: row,
+
+        pagoProgramado,
+
+        abonosActualizados: abonos.length,
+      });
+    }
+
+    // ============================================================
+    // CONTINUAR CON LA LÓGICA ORIGINAL DE EDICIÓN
+    // ============================================================ 
+
+    // ============================================================
     // SOLO SE PUEDEN EDITAR MOVIMIENTOS BANCARIOS INDEPENDIENTES
     // ============================================================
 
@@ -4618,9 +4988,188 @@ export const actualizarMovimientoBanco = async (req, res, next) => {
       proyecto_id,
       anulado,
       monto,
+      fecha,
     } = req.body || {};
 
     const updates = {};
+
+    // ============================================================
+    // EDITAR FECHA DE EGRESO BANCARIO CON ORDEN DE PAGO PROPIA
+    // ============================================================
+
+    if (fecha !== undefined) {
+
+      const fechaNueva =
+        String(fecha || "").trim();
+
+      const fechaValida =
+        /^\d{4}-\d{2}-\d{2}$/.test(fechaNueva) &&
+        !Number.isNaN(
+          Date.parse(`${fechaNueva}T00:00:00Z`)
+        ) &&
+        new Date(`${fechaNueva}T00:00:00Z`)
+          .toISOString()
+          .slice(0, 10) === fechaNueva;
+
+      if (!fechaValida) {
+
+        await t.rollback();
+
+        return res.status(400).json({
+          error: "La fecha ingresada no es válida.",
+        });
+      }
+
+      const fechaAnterior =
+        String(row.fecha || "").slice(0, 10);
+
+      // Solamente validamos vinculaciones si cambia la fecha.
+      if (fechaNueva !== fechaAnterior) {
+
+        const permiteEditarFecha =
+          !row.anulado &&
+          row.tipo === "egreso" &&
+          referenciaEsOrdenPropia &&
+          ordenPendiente &&
+          orden.origen === "egreso_varios_banco" &&
+          row.comprobanteegreso_id == null &&
+          row.comprobanteingreso_id == null &&
+          Math.round(Number(orden.total) * 100) ===
+          Math.round(Number(row.monto) * 100);
+
+        if (!permiteEditarFecha) {
+
+          await t.rollback();
+
+          return res.status(409).json({
+            error:
+              "No se puede modificar la fecha de este movimiento bancario.",
+          });
+        }
+
+        const ordenId = orden.id;
+
+        // Verificar que la OP pertenezca exclusivamente
+        // a este movimiento bancario.
+
+        const [
+          otrosMovimientosBanco,
+          movimientosCaja,
+          echeqs,
+          tarjetas,
+          pagosProgramados,
+          movimientosCtaCte,
+          gastosEstimados,
+        ] = await Promise.all([
+
+          MovimientoBancoTesoreria.count({
+            where: {
+              ordenpago_id: ordenId,
+              id: { [Op.ne]: row.id },
+            },
+            transaction: t,
+          }),
+
+          MovimientoCajaTesoreria.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          EcheqEmitido.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          PagoTarjetaCredito.count({
+            where: {
+              ordenpago_id: ordenId,
+            },
+            transaction: t,
+          }),
+
+          PagoProgramadoTesoreria.count({
+            where: {
+              [Op.or]: [
+                { ordenpago_id: ordenId },
+                {
+                  movimiento_tipo: "MovimientoBancoTesoreria",
+                  movimiento_id: row.id,
+                },
+              ],
+            },
+            transaction: t,
+          }),
+
+          MovimientoCtaCteProveedor.count({
+            where: {
+              [Op.or]: [
+                {
+                  ordenpago_id: ordenId,
+                },
+                {
+                  referencia_tipo: "MovimientoBancoTesoreria",
+                  referencia_id: row.id,
+                },
+                {
+                  origen_tipo: "OrdenPago",
+                  origen_id: ordenId,
+                },
+                {
+                  referencia_tipo: "OrdenPago",
+                  referencia_id: ordenId,
+                },
+              ],
+            },
+            transaction: t,
+          }),
+
+          GastoEstimadoPago.count({
+            where: {
+              referencia_tipo: "MovimientoBancoTesoreria",
+              referencia_id: row.id,
+            },
+            transaction: t,
+          }),
+
+        ]);
+
+        const tieneOtrasVinculaciones =
+          otrosMovimientosBanco > 0 ||
+          movimientosCaja > 0 ||
+          echeqs > 0 ||
+          tarjetas > 0 ||
+          pagosProgramados > 0 ||
+          movimientosCtaCte > 0 ||
+          gastosEstimados > 0;
+
+        if (tieneOtrasVinculaciones) {
+
+          await t.rollback();
+
+          return res.status(409).json({
+            error:
+              "No se puede modificar la fecha porque la orden de pago tiene otras operaciones vinculadas.",
+          });
+        }
+
+        // Preparar actualización de la fecha bancaria.
+        updates.fecha = fechaNueva;
+
+        // Actualizar también la fecha de su Orden de Pago.
+        await orden.update(
+          {
+            fecha: fechaNueva,
+          },
+          {
+            transaction: t,
+          }
+        );
+      }
+    }
 
     if (descripcion !== undefined) {
       updates.descripcion =

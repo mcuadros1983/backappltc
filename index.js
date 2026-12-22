@@ -36,6 +36,7 @@ import {
   ArcaConsultaRecibidos,
   ArcaMapaConciliacion,
 } from "./models/arca/arcaConsultaRecibidos.js";
+import CampaniaComercio from "./models/fidelizacion/campaniaComercioModel.js";
 
 async function main() {
   try {
@@ -138,6 +139,13 @@ async function main() {
     await ArcaMapaConciliacion.sync();
 
     console.log("[SYNC] ✅ Tablas de conciliación ARCA disponibles.");
+
+    console.log("[SYNC] Creando tabla de campañas por comercio...");
+
+    await CampaniaComercio.sync();
+
+    console.log("[SYNC] ✅ Tabla campanias_comercios disponible.");
+
 
     await crearRoles();
 

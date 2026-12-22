@@ -34,8 +34,7 @@ import {
   ComercioQr,
   ComercioAsociado,
 } from "../../models/fidelizacion/index.js";
-
-import { obtenerCampaniaActivaGeneral } from "../../services/fidelizacion/campaignResolverService.js";
+import { obtenerCampaniaActivaParaComercio } from "../../services/fidelizacion/campaignResolverService.js";
 
 import { registrarParticipacionPublica } from "../../controllers/fidelizacion/publicParticipacionController.js";
 import { obtenerCuponPublicoPorToken } from "../../controllers/fidelizacion/publicCuponController.js";
@@ -139,7 +138,9 @@ export const validarQrPublico = async (req, res) => {
       });
     }
 
-    const campania = await obtenerCampaniaActivaGeneral();
+    const campania = await obtenerCampaniaActivaParaComercio(
+      comercio.id
+    );
 
     if (!campania) {
       return res.status(404).json({

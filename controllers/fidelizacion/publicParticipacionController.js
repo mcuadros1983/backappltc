@@ -6,7 +6,7 @@ import {
   ParticipacionCliente,
 } from "../../models/fidelizacion/index.js";
 
-import { obtenerCampaniaActivaGeneral } from "../../services/fidelizacion/campaignResolverService.js";
+import { obtenerCampaniaActivaParaComercio } from "../../services/fidelizacion/campaignResolverService.js";
 import { validarUbicacionCliente } from "../../services/fidelizacion/geoValidationService.js";
 import {
   normalizarTelefono,
@@ -159,7 +159,12 @@ export const registrarParticipacionPublica = async (req, res) => {
       });
     }
 
-    const campania = await obtenerCampaniaActivaGeneral();
+    const campania = await obtenerCampaniaActivaParaComercio(
+      comercio.id,
+      {
+        transaction,
+      }
+    );
 
     if (!campania) {
       await registrarBloqueo({
@@ -352,26 +357,26 @@ export const registrarParticipacionPublica = async (req, res) => {
         },
         premio: resultadoRuleta.premio
           ? {
-              id: resultadoRuleta.premio.id,
-              nombre: resultadoRuleta.premio.nombre,
-              descripcion: resultadoRuleta.premio.descripcion,
-              tipo_premio: resultadoRuleta.premio.tipo_premio,
-              valor: resultadoRuleta.premio.valor,
-              puntos_otorga_comercio:
-                resultadoRuleta.premio.puntos_otorga_comercio,
-            }
+            id: resultadoRuleta.premio.id,
+            nombre: resultadoRuleta.premio.nombre,
+            descripcion: resultadoRuleta.premio.descripcion,
+            tipo_premio: resultadoRuleta.premio.tipo_premio,
+            valor: resultadoRuleta.premio.valor,
+            puntos_otorga_comercio:
+              resultadoRuleta.premio.puntos_otorga_comercio,
+          }
           : null,
         cupon: cupon
           ? {
-              id: cupon.id,
-              numero_cupon: cupon.numero_cupon,
-              token: cupon.token,
-              estado: cupon.estado,
-              fecha_emision: cupon.fecha_emision,
-              fecha_vencimiento: cupon.fecha_vencimiento,
-              qr_url: cupon.qr_url,
-              codigo_validacion: cupon.codigo_validacion,
-            }
+            id: cupon.id,
+            numero_cupon: cupon.numero_cupon,
+            token: cupon.token,
+            estado: cupon.estado,
+            fecha_emision: cupon.fecha_emision,
+            fecha_vencimiento: cupon.fecha_vencimiento,
+            qr_url: cupon.qr_url,
+            codigo_validacion: cupon.codigo_validacion,
+          }
           : null,
       },
     });
