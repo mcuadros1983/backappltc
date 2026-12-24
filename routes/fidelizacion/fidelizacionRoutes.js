@@ -73,6 +73,7 @@ import {
   obtenerCuponClienteAdmin,
   listarCanjesCuponesAdmin,
   obtenerCanjeCuponClienteAdmin,
+  buscarCuponesDisponiblesPorSufijoAdmin,
 } from "../../controllers/fidelizacion/cuponClienteController.js";
 
 import {
@@ -86,6 +87,16 @@ import {
   listarAlertasFraude,
   actualizarEstadoAlertaFraude,
 } from "../../controllers/fidelizacion/alertaFraudeController.js";
+
+import JWTAuth from "../../middleware/jwtMiddleware.js";
+
+import {
+  attachPermissions,
+} from "../../middleware/attachPermissions.js";
+
+import {
+  authorize,
+} from "../../middleware/authorize.js";
 
 export const validarQrPublico = async (req, res) => {
   try {
@@ -248,8 +259,41 @@ router.patch("/admin/premios-clientes/:id/activar", activarPremioCliente);
  * ADMIN - Cupones, canjes y clientes
  */
 
-router.get("/admin/cupones", listarCuponesClienteAdmin);
-router.get("/admin/cupones/:id", obtenerCuponClienteAdmin);
+/*
+ * Protección de las operaciones administrativas
+ * relacionadas con cupones.
+ */
+
+router.use(
+  "/admin/cupones",
+  JWTAuth,
+  attachPermissions,
+  authorize("fidelizacion:cupones")
+);
+
+/*
+ * Listado general de cupones.
+ */
+router.get(
+  "/admin/cupones",
+  listarCuponesClienteAdmin
+);
+
+/*
+ * Búsqueda rápida por los últimos cuatro caracteres.
+ */
+router.get(
+  "/admin/cupones/busqueda-rapida",
+  buscarCuponesDisponiblesPorSufijoAdmin
+);
+
+/*
+ * Detalle individual.
+ */
+router.get(
+  "/admin/cupones/:id",
+  obtenerCuponClienteAdmin
+);
 router.get("/admin/canjes-cupones", listarCanjesCuponesAdmin);
 router.get("/admin/canjes-cupones/:id", obtenerCanjeCuponClienteAdmin);
 router.get("/admin/clientes", listarClientesFidelizacionAdmin);
@@ -322,6 +366,69 @@ router.get("/admin/alertas-fraude", listarAlertasFraude);
 router.patch(
   "/admin/alertas-fraude/:id/estado",
   actualizarEstadoAlertaFraude
+);
+
+/**
+ * ======================================================
+ * INTEGRACIÓN POS JAVA - SIN AUTENTICACIÓN
+ * ======================================================
+ */
+
+/*
+ * Búsqueda rápida de cupones.
+ */
+
+router.get(
+  "/pos/cupones/busqueda-rapida",
+  buscarCuponesDisponiblesPorSufijoAdmin
+);
+
+/*
+ * Validación individual del cupón.
+ */
+
+router.post(
+  "/pos/cupones/validar",
+  validarCuponAdmin
+);
+
+/*
+ * Canje de cupón desde Java.
+ */
+
+router.post(
+  "/pos/cupones/:id/canjear",
+  (req, res) => {
+
+    const usuarioId = Number(
+      process.env.FIDELIZACION_POS_USUARIO_ID
+    );
+
+    if (
+      !Number.isSafeInteger(usuarioId) ||
+      usuarioId <= 0
+    ) {
+
+      return res.status(503).json({
+        ok: false,
+        message:
+          "No se encuentra configurado el usuario de integración POS",
+      });
+
+    }
+
+    /*
+     * Identificar el usuario de integración
+     * requerido por el controlador de canje.
+     */
+
+    req.user = {
+      id: usuarioId,
+    };
+
+    return canjearCuponAdmin(req, res);
+
+  }
 );
 
 export default router;

@@ -14,7 +14,8 @@ import Cierre from "../../models/caja/cierreModel.js";
 import { format } from "date-fns";
 import Clienteoneshot from "../../models/caja/clienteOneShotModel.js";
 import CierreZ from '../../models/caja/cierreZModel.js';
-
+import PlanTarjetaTabla from "../../models/tablas/plantarjetaModel.js";
+import TarjetaDeCreditoTabla from "../../models/tablas/tarjetaDeCreditoModel.js";
 
 const obtenerCajas = async (req, res, next) => {
   try {
@@ -573,7 +574,7 @@ const crearCupones = async (req, res, next) => {
     }));
 
     console.log("payload preparado:", payload[36344]);
-    
+
     const CHUNK = 2000;
     let insertados = 0;
 
@@ -1204,15 +1205,109 @@ const obtenerDetalleDeCajaPorFechaYSucursal = async (req, res, next) => {
       return res.json([]);
     }
 
+    const planesTarjetas = await PlanTarjetaTabla.findAll({
+      raw: true
+    });
+
+    const tarjetasCredito = await TarjetaDeCreditoTabla.findAll({
+      raw: true
+    });
+
+    const mapaPlanes = new Map(
+      planesTarjetas.map(plan => [
+        String(plan.id),
+        plan
+      ])
+    );
+
+    const mapaTarjetas = new Map(
+      tarjetasCredito.map(tarjeta => [
+        String(tarjeta.id),
+        tarjeta
+      ])
+    );
+
+    const normalizarDescripcion = (valor) => {
+
+      return String(valor ?? "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim()
+        .toUpperCase();
+
+    };
+
     const detalles = await Promise.all(
       cajas.map(async (caja) => {
         const cajaId = caja.cajaId;
         const sucursalId = caja.sucursal_id;
 
-        // Realizar sumas de cada modelo
-        const totalCupones = await Cupon.sum("importecupon", {
-          where: { caja_id: cajaId, sucursal_id: sucursalId },
+        // Obtener cupones de la caja
+        const cupones = await Cupon.findAll({
+
+          where: {
+            caja_id: cajaId,
+            sucursal_id: sucursalId
+          },
+
+          attributes: [
+            "importecupon",
+            "plantarjeta_id"
+          ],
+
+          raw: true
+
         });
+
+        let totalCupones = 0;
+        let totalTarjetas = 0;
+        let totalTransferencias = 0;
+        let totalDescuentosManuales = 0;
+
+        for (const cupon of cupones) {
+
+          const importe =
+            Number(cupon.importecupon) || 0;
+
+          // Conservar el total original por compatibilidad
+          totalCupones += importe;
+
+          // Los importes negativos son descuentos manuales
+          if (importe < 0) {
+
+            totalDescuentosManuales += Math.abs(importe);
+
+            continue;
+
+          }
+
+          const plan = mapaPlanes.get(
+            String(cupon.plantarjeta_id)
+          );
+
+          const tarjeta = mapaTarjetas.get(
+            String(plan?.tarjetadecredito_id)
+          );
+
+          const descripcion =
+            normalizarDescripcion(plan?.descripcion) + " " +
+            normalizarDescripcion(tarjeta?.descripcion);
+
+          const esTransferencia =
+            /TRANSFER|\bTRANSF\b|BILLETERA/.test(descripcion);
+
+          if (esTransferencia) {
+
+            totalTransferencias += importe;
+
+          } else {
+
+            totalTarjetas += importe;
+
+          }
+
+        }
+
         const totalCobranzas = await Cobranzactacte.sum("importe", {
           where: { caja_id: cajaId, sucursal_id: sucursalId },
         });
@@ -1244,6 +1339,9 @@ const obtenerDetalleDeCajaPorFechaYSucursal = async (req, res, next) => {
         return {
           caja: caja.dataValues,
           totalCupones,
+          totalTarjetas,
+          totalTransferencias,
+          totalDescuentosManuales,
           totalCobranzas,
           totalGastos,
           totalIngresos,

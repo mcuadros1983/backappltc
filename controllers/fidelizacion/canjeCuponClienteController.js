@@ -17,19 +17,209 @@ import {
   obtenerSaldoPuntosComercio,
 } from "../../services/fidelizacion/pointsService.js";
 
+// export const buscarCuponesDisponiblesPorSufijoAdmin = async (req, res) => {
+//   try {
+//     const sufijo = String(req.query.sufijo || "")
+//       .trim()
+//       .toUpperCase();
+
+//     /*
+//      * Validar que se reciban exactamente
+//      * cuatro caracteres hexadecimales.
+//      */
+//     if (!/^[0-9A-F]{4}$/.test(sufijo)) {
+//       return res.status(400).json({
+//         ok: false,
+//         message:
+//           "Debe ingresar exactamente 4 caracteres del código de validación",
+//       });
+//     }
+
+//     const ahora = new Date();
+
+//     /*
+//      * Buscar exclusivamente cupones:
+//      *
+//      * - Con estado disponible.
+//      * - Que terminen en el código ingresado.
+//      * - Que no estén vencidos.
+//      * - Que no tengan un canje confirmado.
+//      */
+
+//     const cupones = await CuponCliente.findAll({
+//       where: {
+//         estado: "disponible",
+
+//         codigo_validacion: {
+//           [Op.iLike]: `%${sufijo}`,
+//         },
+
+//         [Op.or]: [
+//           {
+//             fecha_vencimiento: {
+//               [Op.is]: null,
+//             },
+//           },
+//           {
+//             fecha_vencimiento: {
+//               [Op.gte]: ahora,
+//             },
+//           },
+//         ],
+
+//         "$canje.id$": {
+//           [Op.is]: null,
+//         },
+//       },
+
+//       attributes: [
+//         "id",
+//         "numero_cupon",
+//         "codigo_validacion",
+//         "estado",
+//         "fecha_emision",
+//         "fecha_vencimiento",
+//       ],
+
+//       include: [
+//         {
+//           model: ClienteFidelizacion,
+//           as: "cliente",
+//           required: false,
+//           attributes: [
+//             "id",
+//             "nombre",
+//             "telefono",
+//           ],
+//         },
+//         {
+//           model: ComercioAsociado,
+//           as: "comercio",
+//           required: false,
+//           attributes: [
+//             "id",
+//             "nombre_fantasia",
+//           ],
+//         },
+//         {
+//           model: CampaniaFidelizacion,
+//           as: "campania",
+//           required: false,
+//           attributes: [
+//             "id",
+//             "nombre",
+//           ],
+//         },
+//         {
+//           model: PremioCliente,
+//           as: "premio",
+//           required: false,
+//           attributes: [
+//             "id",
+//             "nombre",
+//             "descripcion",
+//             "tipo_premio",
+//             "valor",
+//             "puntos_otorga_comercio",
+//           ],
+//         },
+//         {
+//           model: CanjeCuponCliente,
+//           as: "canje",
+//           required: false,
+//           attributes: [],
+//           where: {
+//             estado: "confirmado",
+//           },
+//         },
+//       ],
+
+//       order: [
+//         ["fecha_emision", "DESC"],
+//         ["id", "DESC"],
+//       ],
+//     });
+
+//     return res.json({
+//       ok: true,
+//       message: cupones.length
+//         ? "Cupones disponibles encontrados"
+//         : "No se encontraron cupones disponibles",
+//       data: cupones,
+//       total: cupones.length,
+//     });
+
+//   } catch (error) {
+//     console.error(
+//       "[buscarCuponesDisponiblesPorSufijoAdmin]",
+//       error
+//     );
+
+//     return res.status(500).json({
+//       ok: false,
+//       message: "Error al buscar cupones disponibles",
+//     });
+//   }
+// };
+
+// export const validarCuponAdmin = async (req, res) => {
+//   try {
+//     const { codigo } = req.body;
+
+//     if (!codigo) {
+//       return res.status(400).json({
+//         ok: false,
+//         message: "Debe ingresar número de cupón, token o código de validación",
+//       });
+//     }
+
+//     const cupon = await obtenerCuponPorCodigo({
+//       codigo: String(codigo).trim(),
+//       Op,
+//     });
+
+//     const validacion = validarEstadoCupon(cupon);
+
+//     if (!validacion.ok) {
+//       return res.status(validacion.status).json({
+//         ok: false,
+//         code: validacion.code,
+//         message: validacion.message,
+//         data: cupon,
+//       });
+//     }
+
+//     return res.json({
+//       ok: true,
+//       code: validacion.code,
+//       message: validacion.message,
+//       data: cupon,
+//     });
+//   } catch (error) {
+//     console.error("[validarCuponAdmin]", error);
+
+//     return res.status(500).json({
+//       ok: false,
+//       message: "Error al validar cupón",
+//       error: error.message,
+//     });
+//   }
+// };
+
 export const validarCuponAdmin = async (req, res) => {
   try {
-    const { codigo } = req.body;
+    const codigo = String(req.body?.codigo || "").trim();
 
     if (!codigo) {
       return res.status(400).json({
         ok: false,
-        message: "Debe ingresar número de cupón, token o código de validación",
+        message:
+          "Debe ingresar número de cupón, token o código de validación",
       });
     }
 
     const cupon = await obtenerCuponPorCodigo({
-      codigo: String(codigo).trim(),
+      codigo,
       Op,
     });
 
@@ -44,19 +234,42 @@ export const validarCuponAdmin = async (req, res) => {
       });
     }
 
+    /*
+     * Verificación adicional:
+     * no permitir validar un cupón que ya tenga
+     * un canje confirmado.
+     */
+
+    const canjeExistente = await CanjeCuponCliente.findOne({
+      where: {
+        cupon_id: cupon.id,
+        estado: "confirmado",
+      },
+      attributes: ["id"],
+    });
+
+    if (canjeExistente) {
+      return res.status(409).json({
+        ok: false,
+        code: "CUPON_YA_CANJEADO",
+        message: "Este cupón ya fue canjeado",
+        data: cupon,
+      });
+    }
+
     return res.json({
       ok: true,
       code: validacion.code,
       message: validacion.message,
       data: cupon,
     });
+
   } catch (error) {
     console.error("[validarCuponAdmin]", error);
 
     return res.status(500).json({
       ok: false,
       message: "Error al validar cupón",
-      error: error.message,
     });
   }
 };

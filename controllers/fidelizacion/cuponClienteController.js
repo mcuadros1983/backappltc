@@ -432,3 +432,217 @@ export const obtenerCanjeCuponClienteAdmin = async (req, res) => {
     });
   }
 };
+
+export const buscarCuponesDisponiblesPorSufijoAdmin = async (req, res) => {
+  try {
+
+    const sufijo = String(req.query.sufijo || "")
+      .trim()
+      .toUpperCase();
+
+    if (!/^[0-9A-F]{4}$/.test(sufijo)) {
+
+      return res.status(400).json({
+        ok: false,
+        message:
+          "Debe ingresar exactamente 4 caracteres del código de validación",
+      });
+
+    }
+
+    const ahora = new Date();
+
+    /*
+     * Buscar todos los cupones coincidentes,
+     * independientemente de su estado.
+     */
+
+    const cupones = await CuponCliente.findAll({
+
+      where: {
+        codigo_validacion: {
+          [Op.iLike]: `%${sufijo}`,
+        },
+      },
+
+      attributes: [
+        "id",
+        "numero_cupon",
+        "codigo_validacion",
+        "estado",
+        "fecha_emision",
+        "fecha_vencimiento",
+      ],
+
+      include: [
+        {
+          model: ClienteFidelizacion,
+          as: "cliente",
+          required: false,
+          attributes: [
+            "id",
+            "nombre",
+            "telefono",
+          ],
+        },
+        {
+          model: ComercioAsociado,
+          as: "comercio",
+          required: false,
+          attributes: [
+            "id",
+            "nombre_fantasia",
+          ],
+        },
+        {
+          model: CampaniaFidelizacion,
+          as: "campania",
+          required: false,
+          attributes: [
+            "id",
+            "nombre",
+          ],
+        },
+        {
+          model: PremioCliente,
+          as: "premio",
+          required: false,
+          attributes: [
+            "id",
+            "nombre",
+            "descripcion",
+            "tipo_premio",
+            "valor",
+            "puntos_otorga_comercio",
+          ],
+        },
+        {
+          model: CanjeCuponCliente,
+          as: "canje",
+          required: false,
+          attributes: [
+            "id",
+            "estado",
+            "fecha_canje",
+            "sucursal_id",
+            "usuario_id",
+          ],
+        },
+      ],
+
+      order: [
+        ["fecha_emision", "DESC"],
+        ["id", "DESC"],
+      ],
+
+    });
+
+    /*
+     * Determinar el estado real de cada cupón
+     * y si puede ser seleccionado.
+     */
+
+    const data = cupones.map((registro) => {
+
+      const cupon = registro.get({
+        plain: true,
+      });
+
+      const tieneCanjeConfirmado =
+        cupon.canje?.estado === "confirmado";
+
+      const estaVencido =
+        cupon.fecha_vencimiento &&
+        new Date(cupon.fecha_vencimiento) < ahora;
+
+      let estadoBusqueda = cupon.estado;
+
+      /*
+       * Priorizar un canje confirmado
+       * independientemente del estado almacenado.
+       */
+
+      if (
+        tieneCanjeConfirmado ||
+        cupon.estado === "usado"
+      ) {
+
+        estadoBusqueda = "canjeado";
+
+      } else if (
+        cupon.estado === "disponible" &&
+        estaVencido
+      ) {
+
+        estadoBusqueda = "vencido";
+
+      }
+
+      /*
+       * Solamente pueden seleccionarse
+       * los cupones disponibles, sin canje
+       * confirmado y que no estén vencidos.
+       */
+
+      const puedeSeleccionar =
+        estadoBusqueda === "disponible" &&
+        !tieneCanjeConfirmado &&
+        !estaVencido;
+
+      return {
+        ...cupon,
+
+        estado_busqueda: estadoBusqueda,
+
+        puede_seleccionar: Boolean(
+          puedeSeleccionar
+        ),
+      };
+
+    });
+
+    /*
+     * Mostrar primero los cupones disponibles.
+     */
+
+    data.sort(
+      (a, b) =>
+        Number(b.puede_seleccionar) -
+        Number(a.puede_seleccionar)
+    );
+
+    const disponibles = data.filter(
+      (cupon) => cupon.puede_seleccionar
+    ).length;
+
+    return res.json({
+      ok: true,
+
+      message: data.length
+        ? "Cupones encontrados"
+        : "No se encontraron cupones coincidentes",
+
+      data,
+
+      total: data.length,
+
+      disponibles,
+
+      no_disponibles:
+        data.length - disponibles,
+    });
+
+  } catch (error) {
+
+    console.error(
+      "[buscarCuponesDisponiblesPorSufijoAdmin]",
+      error
+    );
+
+    return res.status(500).json({
+      ok: false,
+      message: "Error al buscar cupones",
+    });
+
+  }
+};
